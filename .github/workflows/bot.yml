@@ -1,0 +1,17 @@
+name: bot
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: install
+        run: |
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; else pip install python-telegram-bot aiogram; fi
+      - name: run
+        run: python bot.py
