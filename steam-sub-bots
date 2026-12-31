@@ -1,0 +1,114 @@
+import fs from 'fs/promises';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, Browsers } from '@whiskeysockets/baileys';
+import { normalize } from '../whatsapp/message.js';
+import { handlePublicMessage } from '../heart/public.js';
+import { resolve } from '../security/index.js';
+import { isBanned } from './bans.js';
+import { isAsleep } from './bot-state.js';
+
+const ROOT = './data/sub-sessions';
+const MAX = 20;
+const sessions = new Map();
+
+async function start(number, onCode) {
+  const { state, saveCreds } = await useMultiFileAuthState(`${ROOT}/${number}`);
+  const sock = makeWASocket({ auth: state, browser: Browsers.ubuntu('Chrome') });
+  sessions.set(number, sock);
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify') return;
+    for (const raw of messages) {
+      try {
+        if (!raw.message || await isAsleep()) continue;
+        const m = normalize(raw, sock);
+        if (raw.key.fromMe && String(m.text || '').trim() === '.الغاء_التنصيب') {
+          await m.reply('تم إلغاء التنصيب');
+          await stopSub(number);
+          return;
+        }
+        if (await isBanned(String(raw.key.participant || raw.key.remoteJid))) continue;
+        await handlePublicMessage(m, sock);
+      } catch (e) {
+        console.error('[SUB]', e);
+      }
+    }
+  });
+
+  let asked = false;
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    if (qr && onCode && !asked) {
+      asked = true;
+      try {
+        await onCode(await sock.requestPairingCode(number));
+      } catch (e) {
+        console.error('[SUB PAIR]', e);
+      }
+    }
+
+    if (connection !== 'close' || sessions.get(number) !== sock) return;
+
+    const status = lastDisconnect?.error?.output?.statusCode;
+    const failed = !state.creds.registered && status !== DisconnectReason.restartRequired;
+
+    if (status === DisconnectReason.loggedOut || failed) {
+      await stopSub(number);
+    } else {
+      setTimeout(() => start(number).catch(console.error), 3000);
+    }
+  });
+}
+
+export async function stopSub(number) {
+  const sock = sessions.get(number);
+  sessions.delete(number);
+  sock?.end();
+  await fs.rm(`${ROOT}/${number}`, { recursive: true, force: true });
+}
+
+export async function pair(number, onCode) {
+  number = String(number).replace(/\D/g, '');
+  if (sessions.has(number)) throw new Error('الرقم ده متنصب أو له طلب شغال');
+  if (sessions.size >= MAX) throw new Error('العدد اكتمل حاليًا');
+  sessions.set(number, null);
+  try {
+    await start(number, onCode);
+  } catch (e) {
+    sessions.delete(number);
+    throw e;
+  }
+}
+
+export async function restoreSubs() {
+  const list = await fs.readdir(ROOT).catch(() => []);
+  for (const number of list) await start(number).catch(console.error);
+}
+
+export async function handleInstall(m, raw, sock) {
+  const body = String(m.text || '').trim();
+  if (raw.key.fromMe || !['.تنصيب', '.الغاء_التنصيب'].includes(body)) return false;
+
+  const jid = [raw.key.participantAlt, raw.key.remoteJidAlt, raw.key.participant,
+    raw.key.remoteJid, resolve(m.sender)]
+    .map(String)
+    .find(j => j.endsWith('@s.whatsapp.net'));
+
+  if (!jid) {
+    await m.reply('معرفتش أجيب رقمك');
+    return true;
+  }
+
+  const number = jid.split('@')[0].split(':')[0];
+
+  if (body === '.الغاء_التنصيب') {
+    await stopSub(number);
+    await m.reply('تم إلغاء التنصيب');
+    return true;
+  }
+
+  await m.reply('⏳ جاري تجهيز الكود، هيوصلك خاص');
+  await pair(number, code => sock.sendMessage(jid, {
+    text: `كود الاقتران: ${code}\n\n⚠️ الربط بيدي البوت وصول لحسابك. للإلغاء ابعت .الغاء_التنصيب`
+  }));
+  return true;
+}
